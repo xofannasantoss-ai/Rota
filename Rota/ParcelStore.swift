@@ -58,6 +58,8 @@ final class ParcelStore: ObservableObject {
     @Published private(set) var data = LocalData()
     @Published private(set) var cpf = SecureStorage.read("cpf")
     @Published private(set) var token = SecureStorage.read("token")
+    @Published private(set) var correiosToken = SecureStorage.read("correiosToken")
+    @Published private(set) var seventeenToken = SecureStorage.read("seventeenToken")
     @Published private(set) var isRefreshing = false
     @Published var message: String?
     private var lastAttempt: Date?
@@ -78,7 +80,14 @@ final class ParcelStore: ObservableObject {
         }
     }
     var maskedCPF: String { cpf.isEmpty ? "Não cadastrado" : "***.***.***-\(cpf.suffix(2))" }
-    var configured: Bool { !data.endpoint.isEmpty }
+    var customConfigured: Bool { !data.endpoint.isEmpty }
+    var configured: Bool { customConfigured || !correiosToken.isEmpty || !seventeenToken.isEmpty }
+    func saveProvider(_ provider: String, key: String) throws {
+        guard ["correiosToken", "seventeenToken"].contains(provider) else { throw StorageError.keychain }
+        let clean = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        try SecureStorage.write(clean, account: provider)
+        if provider == "correiosToken" { correiosToken = clean } else { seventeenToken = clean }
+    }
     func count(_ status: ParcelStatus) -> Int { data.parcels.filter { $0.status == status }.count }
 
     private func persist() {
@@ -150,13 +159,47 @@ final class ParcelStore: ObservableObject {
 
     func refreshIfNeeded() async {
         guard data.autoRefresh, configured else { return }
-        if let lastAttempt, Date().timeIntervalSince(lastAttempt) < 45 { return }
+        if let lastAttempt, Date().timeIntervalSince(lastAttempt) < 300 { return }
         await refresh()
+    }
+    @discardableResult
+    func importRemote(_ parcels: [RemoteParcel]) -> Int {
+        var count = 0
+        for remote in parcels {
+            let key = Parcel.normalized(remote.code)
+            guard !key.isEmpty, !data.hiddenCodes.contains(key) else { continue }
+            if let i = data.parcels.firstIndex(where: { $0.key == key }) {
+                let previousDate = data.parcels[i].movements.map(\.date).max()
+                let newDate = remote.movements?.map(\.date).max() ?? remote.updatedAt
+                if let incoming = remote.movements {
+                    var merged = data.parcels[i].movements
+                    for event in incoming where !merged.contains(where: { $0.id == event.id }) { merged.append(event) }
+                    data.parcels[i].movements = merged.sorted { $0.date > $1.date }
+                }
+                if previousDate == nil || newDate.map({ $0 >= previousDate! }) == true {
+                    if remote.status != .unknown || remote.movements?.isEmpty == false || data.parcels[i].remoteStatus == .unknown {
+                        data.parcels[i].remoteStatus = remote.status
+                    }
+                    if let carrier = remote.carrier, !carrier.isEmpty { data.parcels[i].carrier = carrier }
+                    data.parcels[i].updatedAt = remote.updatedAt ?? Date()
+                    if let estimate = remote.estimatedDelivery { data.parcels[i].estimatedDelivery = estimate }
+                }
+            } else {
+                var parcel = Parcel(code: key, name: remote.name ?? "", carrier: remote.carrier ?? "", remoteStatus: remote.status)
+                parcel.updatedAt = remote.updatedAt ?? Date()
+                parcel.estimatedDelivery = remote.estimatedDelivery
+                parcel.movements = remote.movements ?? []
+                data.parcels.append(parcel)
+            }
+            count += 1
+        }
+        if count > 0 { data.lastRefresh = Date(); persist() }
+        return count
     }
     func refresh() async {
         guard !isRefreshing else { return }
-        guard configured, let url = URL(string: data.endpoint) else {
-            message = "Configure um serviço autorizado de rastreamento em Ajustes. Seus pedidos locais permanecem disponíveis."
+        guard configured else {
+            message = "Use Consultar Correios para importar o histórico sem chave ou configure 17TRACK em Ajustes."
             return
         }
         guard !cpf.isEmpty || !data.parcels.isEmpty else {
@@ -166,52 +209,52 @@ final class ParcelStore: ObservableObject {
         isRefreshing = true
         lastAttempt = Date()
         defer { isRefreshing = false }
-        do {
-            var request = URLRequest(url: url, timeoutInterval: 25)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            if !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-            request.httpBody = try JSONEncoder().encode(LookupRequest(cpf: cpf.isEmpty ? nil : cpf, codes: data.parcels.map(\.code)))
-            // Redirects are disabled to keep the CPF/token on the explicitly selected endpoint.
-            let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
-            defer { session.finishTasksAndInvalidate() }
-            let (bytes, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), bytes.count <= 5_000_000 else { throw StorageError.response }
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .custom { decoder in
-                let value = try decoder.singleValueContainer().decode(String.self)
-                let normal = ISO8601DateFormatter()
-                let fractional = ISO8601DateFormatter()
-                fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-                guard let parsed = normal.date(from: value) ?? fractional.date(from: value) else {
-                    throw DecodingError.dataCorruptedError(in: try decoder.singleValueContainer(), debugDescription: "Data ISO 8601 inválida")
-                }
-                return parsed
+        let codes = data.parcels.map(\.code)
+        var count = 0
+        var errors: [String] = []
+        var pending = codes
+        if !correiosToken.isEmpty {
+            for code in codes where code.range(of: "^[A-Z]{2}[0-9]{9}BR$", options: .regularExpression) != nil {
+                do {
+                    let remote = try await TrackingProviders.correios(code: code, token: correiosToken)
+                    count += importRemote([remote])
+                    pending.removeAll { $0 == code }
+                } catch { errors.append("Correios: " + error.localizedDescription) }
             }
-            let result = try decoder.decode(LookupResponse.self, from: bytes)
-            for remote in result.parcels {
-                let key = Parcel.normalized(remote.code)
-                guard !key.isEmpty, !data.hiddenCodes.contains(key) else { continue }
-                if let i = data.parcels.firstIndex(where: { $0.key == key }) {
-                    data.parcels[i].remoteStatus = remote.status
-                    if let carrier = remote.carrier { data.parcels[i].carrier = carrier }
-                    if let movements = remote.movements { data.parcels[i].movements = movements }
-                    data.parcels[i].updatedAt = remote.updatedAt ?? Date()
-                    if let estimate = remote.estimatedDelivery { data.parcels[i].estimatedDelivery = estimate }
-                } else {
-                    var parcel = Parcel(code: key, name: remote.name ?? "", carrier: remote.carrier ?? "", remoteStatus: remote.status)
-                    parcel.updatedAt = remote.updatedAt ?? Date()
-                    parcel.estimatedDelivery = remote.estimatedDelivery
-                    parcel.movements = remote.movements ?? []
-                    data.parcels.append(parcel)
+        }
+        if !seventeenToken.isEmpty, !pending.isEmpty {
+            do { count += importRemote(try await TrackingProviders.seventeen(codes: pending, token: seventeenToken)) }
+            catch { errors.append("17TRACK: " + error.localizedDescription) }
+        }
+        if customConfigured, let url = URL(string: data.endpoint) {
+            do {
+                var request = URLRequest(url: url, timeoutInterval: 25)
+                request.httpMethod = "POST"
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                if !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+                request.httpBody = try JSONEncoder().encode(LookupRequest(cpf: cpf.isEmpty ? nil : cpf, codes: codes))
+                let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+                defer { session.finishTasksAndInvalidate() }
+                let (bytes, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), bytes.count <= 5_000_000 else { throw StorageError.response }
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .custom { decoder in
+                    let container = try decoder.singleValueContainer()
+                    let value = try container.decode(String.self)
+                    guard let parsed = TrackingProviders.date(value) else {
+                        throw DecodingError.dataCorruptedError(in: container, debugDescription: "Data inválida")
+                    }
+                    return parsed
                 }
-            }
-            data.lastRefresh = Date()
-            persist()
-        } catch {
-            message = "Não foi possível atualizar as encomendas. Verifique a conexão e o serviço configurado. Seus dados anteriores foram preservados."
+                let result = try decoder.decode(LookupResponse.self, from: bytes)
+                count += importRemote(result.parcels)
+            } catch { errors.append("Serviço personalizado: " + error.localizedDescription) }
+        }
+        if count == 0 {
+            message = errors.first ?? "Ainda não há novos eventos. O 17TRACK pode demorar alguns minutos após registrar um código. Para consultar por CPF, use o portal Correios."
         }
     }
+
 }
 
 final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {

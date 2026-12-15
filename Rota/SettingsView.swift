@@ -4,6 +4,8 @@ struct SettingsView: View {
     @EnvironmentObject private var store: ParcelStore
     @State private var editingCPF = false
     @State private var editingService = false
+    @State private var showingPortal = false
+    @State private var provider: ProviderChoice?
     @State private var confirmRestore = false
 
     var body: some View {
@@ -25,11 +27,11 @@ struct SettingsView: View {
                         Label("Buscar ao abrir", systemImage: "arrow.trianglehead.clockwise.rotate.90")
                     }
                 } header: { Text("Rastreamento") } footer: {
-                    Text("O CPF fica protegido no iPhone. A busca automática requer um serviço autorizado configurado abaixo.")
+                    Text("O CPF fica protegido no iPhone. Consulte pelo CPF no portal oficial; a busca automática por códigos usa uma API conectada.")
                 }
                 Section {
                     Button {
-                        Task { await store.refresh() }
+                        if store.configured { Task { await store.refresh() } } else { showingPortal = true }
                     } label: {
                         HStack {
                             if store.isRefreshing { ProgressView() } else { Image(systemName: "arrow.clockwise") }
@@ -42,19 +44,36 @@ struct SettingsView: View {
                     .listRowBackground(Color.clear)
                 }
                 Section {
-                    Button {
-                        editingService = true
-                    } label: {
+                    Button { showingPortal = true } label: {
                         HStack {
-                            Label("Serviço autorizado", systemImage: "network").foregroundStyle(.primary)
+                            Label("Correios — portal oficial", systemImage: "shippingbox").foregroundStyle(.primary)
                             Spacer()
-                            Text(store.configured ? "Configurado" : "Não conectado").font(.caption).foregroundStyle(.secondary)
-                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                            Text("Disponível").font(.caption).foregroundStyle(.green)
                         }
                     }
-                    Link("Portal oficial dos Correios", destination: URL(string: "https://rastreamento.correios.com.br/")!)
-                } header: { Text("Integração") } footer: {
-                    Text("O Rota não acessa a API restrita dos Correios sem autorização. É possível manter pedidos e status manualmente.")
+                    Button { provider = .correios } label: {
+                        HStack {
+                            Label("Correios — API Rastro", systemImage: "network").foregroundStyle(.primary)
+                            Spacer()
+                            Text(store.correiosToken.isEmpty ? "Conectar" : "Conectado").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Button { provider = .seventeen } label: {
+                        HStack {
+                            Label("17TRACK", systemImage: "globe.americas").foregroundStyle(.primary)
+                            Spacer()
+                            Text(store.seventeenToken.isEmpty ? "Conectar" : "Conectado").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Button { editingService = true } label: {
+                        HStack {
+                            Label("Serviço personalizado", systemImage: "server.rack").foregroundStyle(.primary)
+                            Spacer()
+                            Text(store.customConfigured ? "Conectado" : "Opcional").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                } header: { Text("Serviços de rastreamento") } footer: {
+                    Text("O portal Correios funciona sem chave, com consulta e importação assistidas. A API Rastro exige contrato e token autorizado; 17TRACK exige chave e consulta por código. O CPF não é enviado ao 17TRACK.")
                 }
                 Section("Aparência") {
                     Picker("Tema", selection: Binding(get: { store.data.theme }, set: store.setTheme)) {
@@ -68,12 +87,14 @@ struct SettingsView: View {
                     }
                 }
                 Section {
-                    LabeledContent("Versão", value: "1.0")
+                    LabeledContent("Versão", value: "1.1")
                 }
             }
             .navigationTitle("Ajustes")
             .sheet(isPresented: $editingCPF) { CPFEditor() }
             .sheet(isPresented: $editingService) { ServiceEditor() }
+            .sheet(isPresented: $showingPortal) { CorreiosPortal(query: store.cpf) }
+            .sheet(item: $provider) { ProviderEditor(provider: $0) }
             .confirmationDialog("Permitir importar encomendas excluídas novamente?", isPresented: $confirmRestore, titleVisibility: .visible) {
                 Button("Permitir") { store.clearHidden() }
                 Button("Cancelar", role: .cancel) {}
@@ -106,7 +127,7 @@ struct CPFEditor: View {
                     }
                 }
                 Section {
-                    Text("O CPF será armazenado no Keychain do iPhone. Somente será transmitido se você configurar explicitamente um serviço autorizado de rastreamento.")
+                    Text("O CPF será armazenado no Keychain do iPhone. Só é enviado ao portal Correios quando você consulta, ou ao seu serviço personalizado autorizado.")
                         .foregroundStyle(.secondary)
                     if let error { Text(error).foregroundStyle(.red) }
                 }
@@ -145,7 +166,7 @@ struct ServiceEditor: View {
                         catch { self.error = error.localizedDescription }
                     }
                     .disabled(!consent || endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if store.configured {
+                    if store.customConfigured {
                         Button("Desconectar serviço", role: .destructive) {
                             do { try store.saveEndpoint("", token: ""); dismiss() }
                             catch { self.error = error.localizedDescription }
@@ -158,6 +179,53 @@ struct ServiceEditor: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancelar") { dismiss() } } }
             .onAppear { endpoint = store.data.endpoint; token = store.token }
+        }
+    }
+}
+
+enum ProviderChoice: String, Identifiable {
+    case correios, seventeen
+    var id: String { rawValue }
+    var title: String { self == .correios ? "Correios API" : "17TRACK" }
+    var account: String { self == .correios ? "correiosToken" : "seventeenToken" }
+    var website: URL { URL(string: self == .correios ? "https://cws.correios.com.br/" : "https://api.17track.net/")! }
+}
+
+struct ProviderEditor: View {
+    @EnvironmentObject private var store: ParcelStore
+    @Environment(\.dismiss) private var dismiss
+    let provider: ProviderChoice
+    @State private var key = ""
+    @State private var consent = false
+    @State private var error: String?
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    SecureField(provider == .correios ? "Token Bearer autorizado" : "Chave de API 17token", text: $key).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Link("Obter acesso ao serviço", destination: provider.website)
+                } header: { Text("Credencial da API") } footer: {
+                    Text(provider == .correios ? "Token da API Rastro, não sua senha do Meu Correios. A consulta só funciona para objetos autorizados pelo contrato. Tokens podem expirar." : "Crie uma conta API no 17TRACK e adicione sua chave pessoal. O app envia apenas os códigos; cadastros novos podem consumir cota.")
+                }
+                Section {
+                    Toggle("Autorizo o envio dos códigos para este serviço", isOn: $consent)
+                    Button("Salvar e conectar") {
+                        do {
+                            try store.saveProvider(provider.account, key: key)
+                            dismiss()
+                            Task { await store.refresh() }
+                        } catch { self.error = error.localizedDescription }
+                    }.disabled(!consent || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Desconectar", role: .destructive) {
+                        do { try store.saveProvider(provider.account, key: ""); dismiss() }
+                        catch { self.error = error.localizedDescription }
+                    }
+                    if let error { Text(error).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle(provider.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancelar") { dismiss() } } }
         }
     }
 }

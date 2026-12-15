@@ -1,4 +1,4 @@
-# Rota — rastreador pessoal para iPhone
+# Rota — rastreador pessoal para iPhone (1.1)
 
 Aplicativo nativo SwiftUI, iOS 26 ou posterior. O layout adota Liquid Glass, barra nativa de duas abas, tema automático/claro/escuro, indicadores com filtros, cadastro e gestão local de encomendas.
 
@@ -13,7 +13,7 @@ Aplicativo nativo SwiftUI, iOS 26 ou posterior. O layout adota Liquid Glass, bar
 - Preservar status manual até voltar para Automático.
 - Evitar reimportar códigos excluídos, até liberar a importação nos Ajustes ou recadastrar o código manualmente.
 
-O projeto não possui dados de demonstração, rastreamento fictício, credenciais, telemetria nem serviço de terceiros pré-configurado. A API de rastreamento oficial dos Correios é restrita; cadastrar o CPF por si só não viabiliza a busca automática. O app oferece acesso ao portal oficial e um conector configurável para uma futura API autorizada. Não envie CPF para serviços desconhecidos.
+O projeto não possui dados de demonstração, rastreamento fictício, credenciais, telemetria nem chave de serviço de terceiros pré-configurada. A API de rastreamento oficial dos Correios é restrita; cadastrar o CPF por si só não viabiliza a busca automática. O app oferece consulta assistida e importação de histórico pelo portal oficial dos Correios, integração por token com a API Rastro (restrita ao contrato do remetente), 17TRACK v2.4 com sua chave pessoal e um conector configurável para serviços autorizados. Não envie CPF para serviços desconhecidos.
 
 ## Gerar Rota.ipa sem Mac (GitHub Actions)
 
@@ -34,7 +34,7 @@ Autentique-se com o GitHub CLI (`gh auth login`) ou outro método suportado pelo
 4. Na execução concluída com sucesso, baixe o artefato **Rota-IPA** e extraia o arquivo `Rota.ipa`.
 5. Importe o IPA em um instalador de sideload compatível, como SideStore ou AltStore, para assinar com sua conta Apple e instalar. O IPA gerado é propositalmente não assinado; a instalação depende da configuração de sideload e das restrições do iOS.
 
-O workflow usa o runner macos-26 e XcodeGen para criar o projeto, compilar para iPhone arm64, empacotar `Payload/Rota.app` e verificar o ZIP. O GitHub pode contabilizar minutos de compilação conforme o plano do repositório.
+O workflow usa o runner macos-26-intel e XcodeGen para criar o projeto, compilar para iPhone arm64, empacotar `Payload/Rota.app` e verificar o ZIP. O GitHub pode contabilizar minutos de compilação conforme o plano do repositório.
 
 ## Se você tem Mac
 
@@ -88,4 +88,14 @@ Status aceitos: `unknown`, `in_transit`, `out_for_delivery`, `delivered`. Campos
 
 ## Validação e limitações
 
-O projeto foi elaborado em Linux e não compilado com Xcode neste ambiente. A primeira execução do workflow é a verificação real da compilação iOS. A compatibilidade final com SideStore e o comportamento visual precisam ser testados no iPhone. Notificações push/atualização em segundo plano e integração direta com transportadoras não fazem parte da versão 1.
+O projeto foi elaborado em Linux e não compilado com Xcode neste ambiente. A primeira execução do workflow é a verificação real da compilação iOS. A compatibilidade final com SideStore e o comportamento visual precisam ser testados no iPhone. Notificações push/atualização em segundo plano e consulta automática universal por CPF não fazem parte da versão 1.
+
+
+## Rastreamento na versão 1.1
+
+- Correios: em Encomendas ou Ajustes, toque em consultar pelo CPF (se um CPF estiver salvo) ou abra os detalhes de uma encomenda para consultar pelo código. Faça a consulta normalmente no portal oficial, expanda os eventos e toque em Importar histórico. O importador lê somente o texto visível, com confirmação antes de salvar. Se a página mudar ou não expuser os eventos, é possível colar o texto da consulta. Não contorna CAPTCHA, autenticação ou restrições de acesso.
+- API Rastro: em Ajustes, conecte o token Bearer emitido oficialmente para seu contrato. A API só consulta objetos autorizados. Tokens expirados precisam ser substituídos.
+- 17TRACK: em Ajustes, conecte sua chave de API pessoal. O Rota consulta os códigos em lotes; registra apenas números explicitamente não registrados. A primeira resposta pode demorar alguns minutos. Nunca envia seu CPF ao 17TRACK. A chave permanece no Keychain.
+- Serviço personalizado: mantém o contrato anterior, incluindo busca por CPF quando o serviço tiver acesso autorizado.
+- Sem uma integração automática, a busca pelo CPF é assistida no portal oficial; não existe uma promessa de consulta automática universal por CPF.
+- Nenhuma credencial, CPF ou código real é incluído no repositório.

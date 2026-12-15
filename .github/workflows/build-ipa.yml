@@ -15,6 +15,10 @@ jobs:
         run: |
           xcodebuild -version
           xcodebuild -showsdks
+      - name: Test tracking parsers
+        run: |
+          swiftc -swift-version 5 Rota/Models.swift Rota/TrackingProviders.swift Rota/PortalParser.swift tests/TrackingSmoke.swift -o "$RUNNER_TEMP/tracking-smoke"
+          "$RUNNER_TEMP/tracking-smoke"
       - name: Generate Xcode project
         run: |
           command -v xcodegen >/dev/null || brew install xcodegen

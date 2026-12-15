@@ -5,6 +5,7 @@ struct HomeView: View {
     @EnvironmentObject private var store: ParcelStore
     @State private var filter: ParcelStatus?
     @State private var adding = false
+    @State private var portalQuery: PortalQuery?
     @State private var editing: Parcel?
     @State private var deleting: Parcel?
     @State private var newName = ""
@@ -24,6 +25,15 @@ struct HomeView: View {
                         metric(.inTransit, title: "Em trânsito", count: store.count(.inTransit), icon: "arrow.left.arrow.right", color: .blue)
                         metric(.delivered, title: "Entregues", count: store.count(.delivered), icon: "checkmark.circle", color: .green)
                     }
+                    Button {
+                        portalQuery = PortalQuery(value: store.cpf)
+                    } label: {
+                        HStack {
+                            Label(store.cpf.isEmpty ? "Consultar Correios" : "Consultar pelo CPF", systemImage: "magnifyingglass")
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption)
+                        }.font(.subheadline.weight(.semibold)).padding(.vertical, 6)
+                    }.buttonStyle(.glass)
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Meus pedidos").font(.title2.bold()).accessibilityAddTraits(.isHeader)
                         if visibleParcels.isEmpty {
@@ -80,6 +90,7 @@ struct HomeView: View {
                 ParcelDetailView(id: id)
             }
             .sheet(isPresented: $adding) { AddParcelView() }
+            .sheet(item: $portalQuery) { q in CorreiosPortal(query: q.value) }
             .alert("Alterar nome", isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
                 TextField("Nome", text: $newName)
                 Button("Salvar") { if let editing { store.rename(editing.id, to: newName) }; editing = nil }
@@ -118,7 +129,7 @@ struct HomeView: View {
                         } else if let date = store.data.lastRefresh {
                             Text("Atualizado \(date, style: .relative) atrás")
                         } else {
-                            Text(store.configured ? "Aguardando atualização" : "Rastreamento local")
+                            Text(store.configured ? "Aguardando atualização" : "Correios disponível")
                         }
                     }
                     .font(.subheadline)
@@ -262,6 +273,7 @@ struct ParcelDetailView: View {
     @EnvironmentObject private var store: ParcelStore
     @Environment(\.dismiss) private var dismiss
     @State private var confirmDelete = false
+    @State private var showingPortal = false
     let id: UUID
 
     var body: some View {
@@ -286,8 +298,15 @@ struct ParcelDetailView: View {
                             LabeledContent("Última atualização") { Text(updated, style: .date) }
                         }
                         Button { UIPasteboard.general.string = parcel.code } label: { Label("Copiar código", systemImage: "doc.on.doc") }
-                        Link(destination: URL(string: "https://rastreamento.correios.com.br/")!) {
-                            Label("Abrir rastreamento dos Correios", systemImage: "safari")
+                        if parcel.code.range(of: "^[A-Z]{2}[0-9]{9}BR$", options: .regularExpression) != nil {
+                            Button { showingPortal = true } label: {
+                                Label("Consultar e importar dos Correios", systemImage: "tray.and.arrow.down")
+                            }
+                        }
+                        if store.configured {
+                            Button { Task { await store.refresh() } } label: {
+                                Label("Atualizar rastreamento", systemImage: "arrow.clockwise")
+                            }.disabled(store.isRefreshing)
                         }
                     }
                     Section("Status") {
@@ -321,6 +340,7 @@ struct ParcelDetailView: View {
                         Button("Excluir encomenda", role: .destructive) { confirmDelete = true }
                     }
                 }
+                .sheet(isPresented: $showingPortal) { CorreiosPortal(query: parcel.code) }
                 .navigationTitle("Detalhes")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar(.visible, for: .navigationBar)
